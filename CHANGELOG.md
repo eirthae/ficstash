@@ -4,6 +4,37 @@ All notable changes to FicStash are recorded here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). The app has no numeric version
 scheme yet, so entries are dated and reference the commit that shipped them.
 
+## 2026-12-19 — "Check for new works" finds all of them (v0.8.85)
+
+Checked against AO3 itself: the Shane Hollander/Ilya Rozanov group (complete,
+English, with its excludes) has **1,948** works updated in the last 30 days.
+FicStash had **271**. Here's why, and what changed.
+
+### Fixed
+
+- **"Check for new works" read only the newest 20.** It assumed the nightly run
+  caught the rest, but since AO3's outage the nightly's searches are refused
+  almost every run, so anything past those 20 was never seen. A busy tag gets
+  ~65 updates a day. The check now walks back, newest first, to the day of
+  your last finished check (30 days the first time), 10 pages per tap. A
+  check that gets cut short keeps its place, and the next tap carries on.
+- **Searches asked AO3 for everything and filtered on the phone.** A
+  "Complete works" group in English fetched ongoing and other-language works
+  too, then threw most of each page away, so both buttons spent their pages on
+  works they'd drop. AO3 now does the filtering (completion status, plus your
+  language when you've picked exactly one), so a page holds 20 works the group
+  actually wants.
+- **"Found 151" when nothing was new.** A tap made before the group's list
+  had loaded counted the whole group as new. It now counts against what's
+  really there.
+- **The nightly kept asking AO3 after it said slow down.** Discovery stopped at
+  the first slow-down, but chapter checks kept going: about 270 rate-limited
+  answers and 100 refused connections per run, 4–5 runs a day. Now the first
+  "slow down" ends all AO3 requests for that run. The skipped works go first
+  next run.
+- Editing a group's tags now forgets where an unfinished walk had got to,
+  since those page numbers belonged to the old search.
+
 ## 2026-11-22 — The phone minds its manners with AO3 (v0.8.84)
 
 AO3 counts requests per internet connection and answers "429 / Retry later"

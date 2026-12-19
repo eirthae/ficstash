@@ -206,13 +206,36 @@ def _is_slow_down(exc: BaseException) -> bool:
     return "rate-limited" in text or "429" in text
 
 
-def _with_backoff(fn, *, what: str, broad: bool = False, retry_slow_down: bool = True):
+# Set the first time AO3 says "slow down" in a run; from then on every AO3 pass
+# skips its AO3 work for the rest of the run (other sources carry on).
+#
+# Discovery already stopped at the first slow-down; the chapter refresh didn't.
+# In December it kept going, one work every 6s, after AO3 had said stop: ~270
+# "We are being rate-limited" answers and ~100 refused connections per run, four
+# or five runs a day — refused requests that keep a rate limit going and achieve
+# nothing. One slow-down now ends AO3 work for the run.
+_AO3_HALT: dict = {"why": ""}
+
+
+def _halt_ao3(why: str) -> None:
+    if not _AO3_HALT["why"]:
+        _AO3_HALT["why"] = why
+        print(f"  AO3 asked us to slow down ({why}) — no more AO3 requests this run.")
+
+
+def _ao3_halted() -> bool:
+    return bool(_AO3_HALT["why"])
+
+
+def _with_backoff(fn, *, what: str, broad: bool = False):
     """Run fn(), retrying with growing waits.
 
-    Always retries RateLimitError. With broad=True, also retries any other
-    exception — used for tag/language search listing pages, where AO3
-    occasionally returns a malformed page under load that ao3-api surfaces as an
-    AttributeError rather than a clean 429.
+    Retries RateLimitError (an AO3 error page under load). With broad=True, also
+    retries any other exception — used for tag/language search listing pages,
+    where AO3 occasionally returns a malformed page under load that ao3-api
+    surfaces as an AttributeError rather than a clean 429.
+
+    Never retries AO3 saying "slow down": that halts AO3 work for the run.
     """
     for attempt, wait in enumerate((0, *BACKOFF_SECONDS)):
         if wait:
@@ -221,17 +244,22 @@ def _with_backoff(fn, *, what: str, broad: bool = False, retry_slow_down: bool =
         try:
             return fn()
         except RateLimitError as exc:
-            if attempt >= len(BACKOFF_SECONDS) or (not retry_slow_down and _is_slow_down(exc)):
+            if _is_slow_down(exc):
+                _halt_ao3(what)
+                raise
+            if attempt >= len(BACKOFF_SECONDS):
                 raise
         except Exception as exc:  # noqa: BLE001
+            if _is_slow_down(exc):
+                _halt_ao3(what)
+                raise
             # A 403/418 is a site deciding "not you" (Royal Road and Scribble
             # Hub serve a Cloudflare challenge to anything automated). Waiting
             # 10/25/60s and asking again only repeats the refusal — ~95s a group,
             # every night — so it is raised at once.
             # ao3-api reports a slow-down as its own HTTPError("We are being
             # rate-limited…"), not a RateLimitError, so it lands here.
-            if (_is_refusal(exc) or not broad or attempt >= len(BACKOFF_SECONDS)
-                    or (not retry_slow_down and _is_slow_down(exc))):
+            if _is_refusal(exc) or not broad or attempt >= len(BACKOFF_SECONDS):
                 raise
     raise RuntimeError(f"gave up on {what} after backoff")
 
@@ -1014,6 +1042,8 @@ def main() -> None:
     for w in wanted:
         src_id = w["source"]
         wid = w["source_work_id"]
+        if src_id == "ao3" and _ao3_halted():
+            continue  # stays wanted; the next run tries again
         try:
             if src_id == "ao3":
                 if wid in have_offline:
@@ -1119,6 +1149,8 @@ def main() -> None:
         for w in stale:
             src_id = w["source"]
             wid = w["source_work_id"]
+            if src_id == "ao3" and _ao3_halted():
+                continue
             if wid in have_offline:
                 continue
             try:
@@ -1242,6 +1274,9 @@ def main() -> None:
     print(f"{len(repair_ids)} work(s) with blank metadata to repair.")
     repaired = repair_failed = 0
     for wid in repair_ids:
+        if _ao3_halted():
+            print("    AO3 asked us to slow down — repair resumes next run.")
+            break
         if wid in processed:
             continue  # already re-fetched this run
         try:
@@ -1369,7 +1404,7 @@ def main() -> None:
     ao3_search_down = False
     while True:
       for g in pending:
-        if ao3_search_down and (g.get("source") or "ao3") == "ao3":
+        if (ao3_search_down or _ao3_halted()) and (g.get("source") or "ao3") == "ao3":
             failed.append(g)  # not attempted this run; window untouched
             continue
         if not _within_budget(_refresh_reserve_seconds()):
@@ -1462,7 +1497,6 @@ def main() -> None:
                     # "slow down" 10/25/60s later — and then moving on to the next
                     # group to do it again — is how one nightly turned into ~140
                     # refused searches. One slow-down ends searching for the run.
-                    retry_slow_down=False,
                 )
                 kept = [m for m in metas if keep_discovery_language(m) and _keep_status(m)]
                 dropped = len(metas) - len(kept)
@@ -1589,6 +1623,9 @@ def main() -> None:
         wid = row["source_work_id"]
         if wid in have_offline:
             continue  # already downloaded in full this run
+        if _ao3_halted():
+            print("    AO3 asked us to slow down — backfill resumes next run.")
+            break
         try:
             space()
             meta = _with_backoff(
@@ -1703,6 +1740,7 @@ def main() -> None:
         ongoing = fetch_ongoing_offline_works(db, limit=refresh_max)
         print(f"{len(ongoing)} ongoing work(s) to re-check (max {refresh_max or 'no cap'}).")
     rc_updated = rc_same = rc_failed = 0
+    refresh_halted = 0  # AO3 works left for next run after a slow-down
     refresh_linker = None
     for row in ongoing:
         if not _within_budget():
@@ -1710,6 +1748,9 @@ def main() -> None:
             break
         src_id = row.get("source") or "ao3"
         wid = row.get("source_work_id") or ""
+        if src_id == "ao3" and _ao3_halted():
+            refresh_halted += 1
+            continue  # the stalest-first order brings it back first next run
         stored = int(row.get("chapters") or 0)
         try:
             if src_id == "ao3":
@@ -1782,7 +1823,8 @@ def main() -> None:
             # starvation this ordering exists to prevent.
             if row.get("id"):
                 mark_work_refreshed(db, row["id"])
-    print(f"Refresh ongoing: {rc_updated} updated, {rc_same} unchanged, {rc_failed} failed.")
+    print(f"Refresh ongoing: {rc_updated} updated, {rc_same} unchanged, {rc_failed} failed"
+          + (f", {refresh_halted} left for next run (AO3 asked us to slow down)." if refresh_halted else "."))
     if len(ongoing) > (rc_updated + rc_same + rc_failed):
         done = rc_updated + rc_same + rc_failed
         print(f"  {len(ongoing) - done} of {len(ongoing)} not reached this run — "

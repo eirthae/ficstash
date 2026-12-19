@@ -5,7 +5,7 @@ import { fetchWork as fetchScribbleWork } from './sources/scribblehub.js';
 import { searchRomanceBooks, slugsForNames } from './sources/romanceio.js';
 import { statusMatches, passesGlobalPrefs, excludedForShelf } from './shelving.js';
 import {
-  normGroup, matchRow, bookMatchRow, workRow, chapterRows, walkAllTime,
+  normGroup, matchRow, bookMatchRow, workRow, chapterRows, walkAllTime, newCheckAnchor, pastAnchor,
   newChapters, chapterUpdateRows, seriesFetchPlan, isDefinitiveFailure,
 } from './ondevice-pure.js';
 
@@ -79,6 +79,19 @@ export async function readDismissedKeys() {
 
 // ---- discovery -------------------------------------------------------------
 
+// What AO3 can filter for us, so each page of 20 is 20 works this group wants:
+// the group's completion status, and your language when you've picked exactly
+// one (AO3's search takes a single language_id). Everything is still checked
+// on the phone afterwards; this only stops pages being spent on works that
+// would be thrown away.
+export function ao3Narrowing(g, prefs) {
+  const langs = ((prefs && prefs.languages) || []).filter((l) => l && l.code);
+  return {
+    complete: g.status === 'complete' ? 'T' : g.status === 'ongoing' ? 'F' : undefined,
+    language: langs.length === 1 ? langs[0].code : undefined,
+  };
+}
+
 // Search AO3 for one group on-device and upsert its matches to Supabase. Returns
 // the number of rows written. ONE page (~20 newest-updated works), for instant
 // results when a group is created or edited — it never touches last_checked, so
@@ -108,9 +121,9 @@ export async function discoverGroup(group, prefs, dismissed, { patient = false }
     if (g.langCode) {
       metas = await searchLanguage(g.langCode, 1, { patient });
     } else if (g.matchMode === 'any' && g.include.length > 1) {
-      for (const t of g.include) { metas.push(...await searchTags([t], excludeNames, 1, { patient })); await sleep(800); }
+      for (const t of g.include) { metas.push(...await searchTags([t], excludeNames, 1, { patient, ...ao3Narrowing(g, prefs) })); await sleep(800); }
     } else {
-      metas = await searchTags(g.include, excludeNames, 1, { patient });
+      metas = await searchTags(g.include, excludeNames, 1, { patient, ...ao3Narrowing(g, prefs) });
     }
   } catch (e) {
     // Let it out instead of returning 0. searchTags/searchLanguage already throw
@@ -193,12 +206,14 @@ async function readWalk(groupId) {
   try {
     const { value } = await Preferences.get({ key: walkKey(groupId) });
     const w = value ? JSON.parse(value) : null;
-    return w && Number.isInteger(w.qi) && Number.isInteger(w.page) && w.page >= 1 ? w : null;
+    // v2: pages of the narrowed search. A place saved by an older build counts
+    // pages of the unfiltered one, so it means nothing now — start over.
+    return w && w.v === 2 && Number.isInteger(w.qi) && Number.isInteger(w.page) && w.page >= 1 ? w : null;
   } catch (e) { return null; }
 }
 async function saveWalk(groupId, w) {
   try {
-    if (w) await Preferences.set({ key: walkKey(groupId), value: JSON.stringify(w) });
+    if (w) await Preferences.set({ key: walkKey(groupId), value: JSON.stringify({ ...w, v: 2 }) });
     else await Preferences.remove({ key: walkKey(groupId) });
   } catch (e) { /* best-effort: worst case the next tap starts at page 1 */ }
 }
@@ -252,7 +267,7 @@ export async function discoverGroupAllTime(group, { onProgress, shouldStop } = {
     // Always patient: a catch-up is a tap the user is watching.
     search: (q, page) => (q === null
       ? searchLanguage(g.langCode, page, { patient: true })
-      : searchTags(q, excludeNames, page, { patient: true })),
+      : searchTags(q, excludeNames, page, { patient: true, ...ao3Narrowing(g, prefs) })),
     write: (metas) => writeAo3Matches(g, metas, prefs, shelfExcl, dismissed, seen),
     sleep,
     shouldStop: shouldStop || (() => false),
@@ -263,6 +278,82 @@ export async function discoverGroupAllTime(group, { onProgress, shouldStop } = {
   // walk is not the worker's incremental window, and claiming it would stop the
   // nightly run from ever looking at this group again.
   return r;
+}
+
+// "Check for new works": walk back from the newest-updated work to the day of
+// the last check that finished (see newCheckAnchor), a few pages per tap.
+// Where it got to is kept per group, so a tap cut short — by AO3, the
+// connection, or the page limit — carries on next time with the same anchor,
+// and the anchor only moves forward once a check has actually reached it.
+// A busy tag needs many pages: AO3 lists ~65 complete English Shane/Ilya works
+// updated a DAY, so a first check back 30 days is ~98 pages. The all-time cap
+// (25) would stop a quarter of the way, call it finished, and move the anchor
+// past everything it skipped. This limit is only a runaway guard.
+const NEWCHECK_MAX_PAGES = 150;
+const NEWCHECK_PAGES_PER_TAP = 10;
+const NEWCHECK_PAGE_GAP_MS = 10000; // same pace as the all-time walk
+const newKey = (groupId) => `fs-newcheck-${groupId}`;
+async function readNewCheck(groupId) {
+  try {
+    const { value } = await Preferences.get({ key: newKey(groupId) });
+    return value ? JSON.parse(value) || {} : {};
+  } catch (e) { return {}; }
+}
+async function saveNewCheck(groupId, state) {
+  try { await Preferences.set({ key: newKey(groupId), value: JSON.stringify(state) }); } catch (e) { /* best-effort */ }
+}
+
+// A group's search changed (tags edited): a saved place in either walk points
+// into the OLD search's pages, so forget both and start over.
+export async function forgetWalks(groupId) {
+  try { await Preferences.remove({ key: walkKey(groupId) }); } catch (e) { /* best-effort */ }
+  try { await Preferences.remove({ key: newKey(groupId) }); } catch (e) { /* best-effort */ }
+}
+
+export async function discoverGroupNew(group, { onProgress, shouldStop } = {}) {
+  const idle = { written: 0, pages: 0, stop: 'done', atPage: 1, anchor: null };
+  if (!hasSupabase) return idle;
+  const g = normGroup(group);
+  if (g.source !== 'ao3') return idle;
+  if (!g.langCode && !g.include.length) return idle;
+
+  const prefs = await readPrefs();
+  const dismissed = await readDismissedKeys();
+  const shelfExcl = excludedForShelf(prefs, 'ao3');
+  const excludeNames = [...g.excluded, ...shelfExcl.map((t) => (t && t.name) || t)]
+    .filter((n, i, a) => n && a.indexOf(n) === i);
+  const queries = g.langCode ? [null]
+    : (g.matchMode === 'any' && g.include.length > 1 ? g.include.map((t) => [t]) : [g.include]);
+
+  const saved = await readNewCheck(g.id);
+  const resuming = !!(saved.next && saved.anchor && saved.startedAt);
+  const anchor = resuming ? saved.anchor : newCheckAnchor({ doneAt: saved.doneAt });
+  const startedAt = resuming ? saved.startedAt : new Date().toISOString();
+  const seen = new Set();
+
+  const r = await walkAllTime({
+    queries,
+    start: resuming ? saved.next : null,
+    perTap: NEWCHECK_PAGES_PER_TAP,
+    maxPages: NEWCHECK_MAX_PAGES,
+    pageSize: AO3_PAGE_SIZE,
+    gapMs: NEWCHECK_PAGE_GAP_MS,
+    retryMs: 2000,
+    search: (q, page) => (q === null
+      ? searchLanguage(g.langCode, page, { patient: true })
+      : searchTags(q, excludeNames, page, { patient: true, ...ao3Narrowing(g, prefs) })),
+    write: (metas) => writeAo3Matches(g, metas, prefs, shelfExcl, dismissed, seen),
+    reachedEnd: (metas) => pastAnchor(metas, anchor),
+    sleep,
+    shouldStop: shouldStop || (() => false),
+    onProgress,
+  });
+  // Finished: the next check walks back only to when THIS one started.
+  // Not finished: keep the anchor and the place, and carry on next tap.
+  await saveNewCheck(g.id, r.next
+    ? { doneAt: saved.doneAt || null, anchor, startedAt, next: r.next }
+    : { doneAt: startedAt });
+  return { ...r, anchor, resumed: resuming };
 }
 
 // Discover one romance.io Books group on-device: query the site's books API by the

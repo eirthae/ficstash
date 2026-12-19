@@ -310,7 +310,7 @@ const retryPolicy = (patient) => (patient
   ? { attempts: 4, waits: PATIENT_WAITS, budgetMs: PATIENT_BUDGET_MS, timeoutMs: PATIENT_TIMEOUT_MS }
   : { attempts: 4 });
 
-export async function searchTags(include, exclude = [], page = 1, { patient = false } = {}) {
+export async function searchTags(include, exclude = [], page = 1, { patient = false, complete, language } = {}) {
   const inc = (include || []).map((t) => String(t).trim()).filter(Boolean);
   if (!inc.length) return [];
   // THROWS when AO3 could not be read, and returns [] only when AO3 genuinely
@@ -319,7 +319,7 @@ export async function searchTags(include, exclude = [], page = 1, { patient = fa
   // the caller then stamped the group as checked. That turned a brand-new
   // group's all-time back-catalogue seed into a one-day incremental window, and
   // the tag stayed empty for good.
-  const r = await fetchHtml(searchUrl(inc, exclude, page), retryPolicy(patient));
+  const r = await fetchHtml(searchUrl(inc, exclude, page, { complete, language }), retryPolicy(patient));
   if (!r || r.status !== 200) {
     throw unavailable(r);
   }

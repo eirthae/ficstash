@@ -1,7 +1,7 @@
 import { supabase, hasSupabase } from './supabase.js';
 import { hashStr, COVER_PALETTES } from '../data/sample.js';
 import { fetchJson } from './fetch.js';
-import { discoverGroup, enqueueSave } from './ondevice.js';
+import { discoverGroup, enqueueSave, forgetWalks } from './ondevice.js';
 import { markOwned } from './ondevice-pure.js';
 import { matchesToDropOnEdit } from './shelving.js';
 import { kickSave } from './sync.js';
@@ -297,7 +297,7 @@ export async function updateGroup(groupId, { label = '', tags, excludedTags = []
   // can say what matches "A + B" now — so that still clears and re-seeds.
   const drop = matchesToDropOnEdit(before, { tags: clean, excludedTags: cleanTags(excludedTags), matchMode, status });
   const del = supabase.from('tag_matches').delete().eq('group_id', groupId).eq('later', false);
-  if (drop.mode === 'all') await del;                               // can't judge locally — re-seed
+  if (drop.mode === 'all') { await del; await forgetWalks(groupId); } // can't judge locally — re-seed
   else if (drop.mode === 'status') await del.neq('status', drop.status); // keep what still qualifies
 
   // Re-discover against the new criteria, on-device, so the tile refills now.

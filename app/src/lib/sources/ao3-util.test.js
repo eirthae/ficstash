@@ -105,3 +105,13 @@ test('a 429 cooldown counts down to nothing', () => {
   assert.equal(minutesLabel(61_000), 'about 2 minutes');
   assert.equal(minutesLabel(1), 'about a minute');
 });
+
+test('searchUrl narrows by completion and language on the AO3 side', () => {
+  const u = new URL(searchUrl(['Shane Hollander/Ilya Rozanov'], ['Cover Art'], 3, { complete: 'T', language: 'en' }));
+  assert.equal(u.searchParams.get('work_search[complete]'), 'T');
+  assert.equal(u.searchParams.get('work_search[language_id]'), 'en');
+  assert.equal(u.searchParams.get('page'), '3');
+  const plain = new URL(searchUrl(['fluff'], [], 1, { complete: 'x' }));
+  assert.equal(plain.searchParams.has('work_search[complete]'), false);
+  assert.equal(plain.searchParams.has('work_search[language_id]'), false);
+});

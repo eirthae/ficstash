@@ -26,31 +26,27 @@ class SlowDownTests(unittest.TestCase):
         self.assertFalse(main._is_slow_down(AO3Unavailable("AO3 served an error page")))
         self.assertFalse(main._is_slow_down(ConnectionError("reset")))
 
-    def test_discovery_does_not_retry_a_slow_down(self):
-        calls = []
+    def setUp(self):
+        main._AO3_HALT["why"] = ""
 
-        def fn():
-            calls.append(1)
-            raise AO3StyleHTTPError("We are being rate-limited. Try again in a while")
+    def tearDown(self):
+        main._AO3_HALT["why"] = ""
 
-        with mock.patch.object(main.time, "sleep") as slept:
-            with self.assertRaises(AO3StyleHTTPError):
-                main._with_backoff(fn, what="t", broad=True, retry_slow_down=False)
-        self.assertEqual(len(calls), 1)
-        slept.assert_not_called()
+    def test_a_slow_down_is_never_retried_and_halts_ao3_for_the_run(self):
+        for exc in (AO3StyleHTTPError("We are being rate-limited. Try again in a while"), RateLimitError("429")):
+            main._AO3_HALT["why"] = ""
+            calls = []
 
-    def test_other_callers_keep_their_backoff(self):
-        calls = []
+            def fn(exc=exc):
+                calls.append(1)
+                raise exc
 
-        def fn():
-            calls.append(1)
-            if len(calls) < 2:
-                raise RateLimitError("429")
-            return "ok"
-
-        with mock.patch.object(main.time, "sleep"):
-            self.assertEqual(main._with_backoff(fn, what="t"), "ok")
-        self.assertEqual(len(calls), 2)
+            with mock.patch.object(main.time, "sleep") as slept:
+                with self.assertRaises(type(exc)):
+                    main._with_backoff(fn, what="refresh metadata 1", broad=True)
+            self.assertEqual(len(calls), 1, exc)
+            slept.assert_not_called()
+            self.assertTrue(main._ao3_halted(), exc)
 
     def test_an_error_page_is_still_retried_during_discovery(self):
         calls = []
@@ -62,7 +58,8 @@ class SlowDownTests(unittest.TestCase):
             return "ok"
 
         with mock.patch.object(main.time, "sleep"):
-            self.assertEqual(main._with_backoff(fn, what="t", broad=True, retry_slow_down=False), "ok")
+            self.assertEqual(main._with_backoff(fn, what="t", broad=True), "ok")
+        self.assertFalse(main._ao3_halted(), "an error page is not a slow-down")
 
 
 if __name__ == "__main__":

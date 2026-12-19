@@ -63,10 +63,18 @@ const SORT_BY_UPDATED = 'revised_at';
 
 // AO3 works-search URL: AND the include tags (other_tag_names), subtract the
 // excludes (excluded_tag_names), most-recently-updated first.
-export function searchUrl(include, exclude = [], page = 1) {
+// `complete` ('T' complete only / 'F' ongoing only) and `language` (AO3's
+// language_id) narrow the search on AO3's side. Without them a "Complete works,
+// English" group fetched every work and threw most of each 20-work page away on
+// the phone: for the Shane/Ilya group that meant AO3 listing ~2,000 matching
+// works a month while the walk spent its page budget on the ones it then
+// dropped.
+export function searchUrl(include, exclude = [], page = 1, { complete, language } = {}) {
   const p = new URLSearchParams();
   p.set('work_search[other_tag_names]', (include || []).join(','));
   if ((exclude || []).length) p.set('work_search[excluded_tag_names]', exclude.join(','));
+  if (complete === 'T' || complete === 'F') p.set('work_search[complete]', complete);
+  if (language) p.set('work_search[language_id]', String(language));
   p.set('work_search[sort_column]', SORT_BY_UPDATED);
   if (page > 1) p.set('page', String(page));
   return `https://${AO3_HOST}/works/search?${p.toString()}`;

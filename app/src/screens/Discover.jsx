@@ -8,7 +8,7 @@ import {
   fetchMatches, dismissMatch, markGroupSeen, autocompleteTags, requestSave,
   markLater, unmarkLater, fetchLaterMatches, fetchFailedMatches, retryMatch, fetchStashCounts,
 } from '../lib/tags.js';
-import { discoverGroup, discoverGroupAllTime, errText } from '../lib/ondevice.js';
+import { discoverGroupNew, discoverGroupAllTime, errText } from '../lib/ondevice.js';
 import { openSiteSearch } from '../lib/sitebrowser.js';
 import { SITE_SOURCES } from '../lib/sitesearch-pure.js';
 import { fetchFailedLinks, retryLinkRequest, removeRequest, retryAllFailedLinks } from '../lib/links.js';
@@ -979,6 +979,15 @@ export function TagResultsScreen({ tag, nav, onLeave, onEdit }) {
     return (rows || []).filter((w) => !before.has(w.id)).length;
   };
 
+  // What's in the group BEFORE a fetch, to count what the fetch added. Read from
+  // the server if the list hasn't loaded yet: an empty "before" made a tap made
+  // while the list was still loading report the whole group as new ("found 151").
+  const snapshotIds = async () => {
+    if (items) return new Set(items.map((w) => w.id));
+    const rows = await fetchMatches(tag.id).catch(() => null);
+    return new Set((rows || []).map((w) => w.id));
+  };
+
   const plural = (n) => `${n} new ${n === 1 ? 'work' : 'works'}`;
   const secs = (t0) => ((Date.now() - t0) / 1000).toFixed(1);
   // "Try again" was the wrong advice: when AO3 refuses searches it's refusing
@@ -1023,7 +1032,6 @@ export function TagResultsScreen({ tag, nav, onLeave, onEdit }) {
   // any more — see didNotFinish for why.
   const run = async (allTime) => {
     if (busy) return;
-    const before = new Set((items || []).map((w) => w.id));
     const t0 = Date.now();
     // Only AO3 has an on-device search; discoverGroup returns 0 for any other
     // source without asking anything, which would read as "Nothing new". Royal
@@ -1031,20 +1039,17 @@ export function TagResultsScreen({ tag, nav, onLeave, onEdit }) {
     // buttons, so this is only a guard.
     if ((tag.source || 'ao3') !== 'ao3') return;
     setJob('device');
+    let before = new Set();
     try {
-      if (allTime) {
-        const r = await discoverGroupAllTime(tag, { onProgress: () => setJob('device') });
-        await reportWalk(r, before, t0);
-        return;
-      }
-      // Check for new works: one page; any failure throws to the catch below.
-      await discoverGroup(tag, undefined, undefined, { patient: true });
-      const added = await refreshAfter(before);
-      setLastRun({ ok: true, text: `On this phone in ${secs(t0)}s · ${added} new · ${before.size + added} in this group` });
+      before = await snapshotIds();
+      // Both buttons are page walks that keep their place between taps.
+      // "Check for new works" walks back to the last check that finished,
+      // not just the newest page (see discoverGroupNew).
+      const r = allTime
+        ? await discoverGroupAllTime(tag, { onProgress: () => setJob('device') })
+        : await discoverGroupNew(tag, { onProgress: () => setJob('device') });
       setMenuOpen(false);
-      if (added) showToast(plural(added), 'solar:magic-stick-3-bold');
-      else showToast('Nothing new', 'solar:check-circle-bold');
-      setJob(null);
+      await reportWalk(r, before, t0, allTime);
     } catch (e) {
       if (e && e.denied) { await standDown(before, t0); return; }
       // Only a source_unavailable error is AO3's. Anything else came from the
@@ -1064,15 +1069,17 @@ export function TagResultsScreen({ tag, nav, onLeave, onEdit }) {
   // One tap of "Catch up all-time". The walk is spread over taps: each does a
   // few pages and saves its place, so every attempt is progress you keep —
   // including one that AO3 or the connection cut short. Say exactly that.
-  const reportWalk = async (r, before, t0) => {
+  const reportWalk = async (r, before, t0, allTime = true) => {
     const added = await refreshAfter(before).catch(() => 0);
     const got = `${plural(added)}${r.pages ? ` from ${r.pages} page${r.pages === 1 ? '' : 's'}` : ''}`;
-    const cont = `Tap Catch up all-time again to carry on from page ${r.atPage}.`;
+    const button = allTime ? 'Catch up all-time' : 'Check for new works';
+    const cont = `Tap ${button} again to carry on from page ${r.atPage}.`;
     let line;
     let toast;
     if (r.stop === 'done') {
-      line = { ok: true, text: `Caught up all-time in ${secs(t0)}s · ${got} · ${before.size + added} in this group` };
-      toast = added ? plural(added) : 'Nothing new — you already had it all';
+      const what = allTime ? 'Caught up all-time' : `Checked back to ${r.anchor || 'the last check'}`;
+      line = { ok: true, text: `${what} in ${secs(t0)}s · ${got} · ${before.size + added} in this group` };
+      toast = added ? plural(added) : (allTime ? 'Nothing new — you already had it all' : 'Nothing new');
     } else if (r.stop === 'tap-limit') {
       line = { ok: true, text: `${got} in ${secs(t0)}s. There's more further back — ${cont}` };
       toast = `${plural(added)} — more to go`;
@@ -1130,7 +1137,7 @@ export function TagResultsScreen({ tag, nav, onLeave, onEdit }) {
   // this group. The list refreshes as results land and again when you close it.
   const browseSite = async () => {
     setMenuOpen(false);
-    const before = new Set((items || []).map((w) => w.id));
+    const before = await snapshotIds();
     let added = 0;
     try {
       await openSiteSearch(tag, {

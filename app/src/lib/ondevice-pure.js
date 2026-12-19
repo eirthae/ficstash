@@ -221,6 +221,7 @@ export function markOwned(matches, ownedRows) {
 export async function walkAllTime({
   queries, start = null, perTap, maxPages, pageSize = 20, gapMs = 0, retryMs = 0,
   search, write, sleep = async () => {}, shouldStop = () => false, onProgress,
+  reachedEnd = () => false,
 }) {
   let qi = start && start.qi < queries.length ? start.qi : 0;
   let page = start && start.qi < queries.length && start.page >= 1 ? start.page : 1;
@@ -255,7 +256,7 @@ export async function walkAllTime({
     written += n || 0;
     pages += 1;
     if (onProgress) onProgress({ pages, written, page });
-    if ((results || []).length < pageSize || page >= maxPages) {
+    if ((results || []).length < pageSize || page >= maxPages || reachedEnd(results)) {
       qi += 1;
       page = 1;
     } else {
@@ -263,4 +264,32 @@ export async function walkAllTime({
     }
   }
   return end('done');
+}
+
+// ---- "Check for new works" ---------------------------------------------------
+// It used to read ONE page — the newest ~20 — on the assumption that the nightly
+// run caught everything else. Since AO3's 2026 outage the nightly's searches are
+// refused almost every run, so anything past those 20 was simply never seen: a
+// tag that used to bring 50+ works a week brought 2 or 3. The check now walks
+// back (newest-updated first) until it reaches the day of the last check that
+// finished, so whatever was updated in between is found however many pages that
+// takes — spread over taps, like the all-time walk.
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const isoDay = (ms) => new Date(ms).toISOString().slice(0, 10);
+
+// The day to walk back to, as AO3's blurb date (YYYY-MM-DD). One day earlier
+// than the last finished check, since blurbs only carry a date and AO3's day
+// boundary needn't be ours. No finished check yet: `fallbackDays` back.
+export function newCheckAnchor({ doneAt = null, now = Date.now(), fallbackDays = 30 } = {}) {
+  const t = doneAt ? Date.parse(doneAt) : NaN;
+  if (Number.isFinite(t) && t <= now) return isoDay(t - DAY_MS);
+  return isoDay(now - fallbackDays * DAY_MS);
+}
+
+// Results are newest-updated first, so once a page holds a blurb dated before
+// the anchor, everything after it is older still: this search is caught up.
+// Blurbs without a parsed date never end the walk.
+export function pastAnchor(results, anchor) {
+  return !!anchor && (results || []).some((m) => m && m.updated && m.updated < anchor);
 }

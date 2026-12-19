@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normGroup, matchRow, bookMatchRow, workRow, chapterRows, paletteFor, walkAllTime,
   newChapters, chapterUpdateRows, seriesFetchPlan, isDefinitiveFailure, markOwned,
+  newCheckAnchor, pastAnchor,
 } from './ondevice-pure.js';
 
 // ---- isDefinitiveFailure (Failed-stash gating) -----------------------------
@@ -370,4 +371,50 @@ test('a stale resume point past the last query starts over', async () => {
   const r = await walk({ start: { qi: 5, page: 9 } });
   assert.equal(r.atPage, 7);
   assert.equal(r.pages, 6);
+});
+
+// ---- Check for new works: walk back to the last finished check -------------
+
+const blurbs = (dates) => dates.map((d, i) => ({ sourceId: String(i), updated: d }));
+
+test('newCheckAnchor: a day before the last finished check, else 30 days back', () => {
+  const now = Date.parse('2026-12-19T12:00:00Z');
+  assert.equal(newCheckAnchor({ doneAt: '2026-12-10T08:00:00Z', now }), '2026-12-09');
+  assert.equal(newCheckAnchor({ now }), '2026-11-19');
+  assert.equal(newCheckAnchor({ doneAt: 'garbage', now }), '2026-11-19');
+  assert.equal(newCheckAnchor({ doneAt: '2027-01-01T00:00:00Z', now }), '2026-11-19', 'a future stamp is not trusted');
+});
+
+test('pastAnchor: a page holding a blurb older than the anchor ends the search', () => {
+  assert.equal(pastAnchor(blurbs(['2026-12-18', '2026-12-10']), '2026-12-09'), false);
+  assert.equal(pastAnchor(blurbs(['2026-12-10', '2026-12-08']), '2026-12-09'), true);
+  assert.equal(pastAnchor(blurbs(['', '']), '2026-12-09'), false, 'undated blurbs never end it');
+  assert.equal(pastAnchor(blurbs(['2020-01-01']), null), false);
+});
+
+test('walkAllTime with reachedEnd: walks past page 1 until the anchor, not further', async () => {
+  // 20-a-page search, newest first: pages 1-3 are newer than the anchor, page 4 crosses it.
+  const day = (n) => `2026-12-${String(19 - n).padStart(2, '0')}`;
+  const asked = [];
+  const r = await walkAllTime({
+    queries: [['A']], perTap: 10, maxPages: 25, pageSize: 20,
+    search: async (q, page) => { asked.push(page); return blurbs(Array(20).fill(day(page * 2))); },
+    write: async (m) => m.length,
+    reachedEnd: (m) => pastAnchor(m, '2026-12-12'),
+  });
+  assert.deepEqual(asked, [1, 2, 3, 4]);
+  assert.equal(r.stop, 'done');
+  assert.equal(r.written, 80);
+  assert.equal(r.next, null);
+});
+
+test('walkAllTime with reachedEnd: a tap cut short keeps its place', async () => {
+  const r = await walkAllTime({
+    queries: [['A']], perTap: 2, maxPages: 25, pageSize: 20,
+    search: async () => blurbs(Array(20).fill('2026-12-18')),
+    write: async (m) => m.length,
+    reachedEnd: (m) => pastAnchor(m, '2026-12-01'),
+  });
+  assert.equal(r.stop, 'tap-limit');
+  assert.deepEqual(r.next, { qi: 0, page: 3 });
 });
