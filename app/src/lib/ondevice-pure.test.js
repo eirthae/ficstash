@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   normGroup, matchRow, bookMatchRow, workRow, chapterRows, paletteFor, walkAllTime,
   newChapters, chapterUpdateRows, seriesFetchPlan, isDefinitiveFailure, markOwned,
-  newCheckAnchor, pastAnchor,
+  newCheckAnchor, pastAnchor, autoCheckDue, autoCheckOrder,
 } from './ondevice-pure.js';
 
 // ---- isDefinitiveFailure (Failed-stash gating) -----------------------------
@@ -417,4 +417,28 @@ test('walkAllTime with reachedEnd: a tap cut short keeps its place', async () =>
   });
   assert.equal(r.stop, 'tap-limit');
   assert.deepEqual(r.next, { qi: 0, page: 3 });
+});
+
+// ---- the daily automatic check ----------------------------------------------
+
+test('autoCheckDue: once a day, sooner when the last one was left unfinished', () => {
+  const now = Date.parse('2026-12-19T12:00:00Z');
+  const ago = (h) => new Date(now - h * 3600000).toISOString();
+  assert.equal(autoCheckDue({ now }), true);
+  assert.equal(autoCheckDue({ last: { at: ago(5), unfinished: false }, now }), false);
+  assert.equal(autoCheckDue({ last: { at: ago(21), unfinished: false }, now }), true);
+  assert.equal(autoCheckDue({ last: { at: ago(2), unfinished: true }, now }), false);
+  assert.equal(autoCheckDue({ last: { at: ago(4), unfinished: true }, now }), true);
+  assert.equal(autoCheckDue({ last: { at: 'junk' }, now }), true);
+  assert.equal(autoCheckDue({ last: { at: ago(-5) }, now }), true);
+});
+
+test('autoCheckOrder: part-way walks first, then oldest finished check, never-checked before both', () => {
+  const groups = [{ id: 'a' }, { id: 'b' }, { id: 'c' }, { id: 'd' }];
+  const states = {
+    a: { doneAt: '2026-12-18T00:00:00Z' },
+    b: { doneAt: '2026-12-10T00:00:00Z' },
+    c: { doneAt: '2026-12-01T00:00:00Z', next: { qi: 0, page: 4 } },
+  };
+  assert.deepEqual(autoCheckOrder(groups, states).map((g) => g.id), ['c', 'd', 'b', 'a']);
 });

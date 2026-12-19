@@ -3,9 +3,10 @@ import { supabase, hasSupabase } from './supabase.js';
 import { searchTags, searchLanguage, fetchWork, seriesWorks, isAo3Url, workIdFromUrl } from './sources/ao3.js';
 import { fetchWork as fetchScribbleWork } from './sources/scribblehub.js';
 import { searchRomanceBooks, slugsForNames } from './sources/romanceio.js';
+import { ao3CooldownLeftMs } from './fetch.js';
 import { statusMatches, passesGlobalPrefs, excludedForShelf } from './shelving.js';
 import {
-  normGroup, matchRow, bookMatchRow, workRow, chapterRows, walkAllTime, newCheckAnchor, pastAnchor,
+  normGroup, matchRow, bookMatchRow, workRow, chapterRows, walkAllTime, newCheckAnchor, pastAnchor, autoCheckDue, autoCheckOrder,
   newChapters, chapterUpdateRows, seriesFetchPlan, isDefinitiveFailure,
 } from './ondevice-pure.js';
 
@@ -236,6 +237,7 @@ async function saveWalk(groupId, w) {
 export async function discoverGroupAllTime(group, { onProgress, shouldStop } = {}) {
   const idle = { written: 0, pages: 0, stop: 'done', fromPage: 1, atPage: 1 };
   if (!hasSupabase) return idle;
+  await yieldToUser();
   const g = normGroup(group);
   if (g.source !== 'ao3') return idle;
   if (!g.langCode && !g.include.length) return idle;
@@ -310,7 +312,14 @@ export async function forgetWalks(groupId) {
   try { await Preferences.remove({ key: newKey(groupId) }); } catch (e) { /* best-effort */ }
 }
 
-export async function discoverGroupNew(group, { onProgress, shouldStop } = {}) {
+export async function discoverGroupNew(group, opts = {}) {
+  // A tap wins over the automatic check: it stops at the end of its page and
+  // saves its place, then the tap goes ahead (both walks share saved state).
+  await yieldToUser();
+  return walkNew(group, opts);
+}
+
+async function walkNew(group, { onProgress, shouldStop, perTap = NEWCHECK_PAGES_PER_TAP, wait = sleep } = {}) {
   const idle = { written: 0, pages: 0, stop: 'done', atPage: 1, anchor: null };
   if (!hasSupabase) return idle;
   const g = normGroup(group);
@@ -334,7 +343,7 @@ export async function discoverGroupNew(group, { onProgress, shouldStop } = {}) {
   const r = await walkAllTime({
     queries,
     start: resuming ? saved.next : null,
-    perTap: NEWCHECK_PAGES_PER_TAP,
+    perTap,
     maxPages: NEWCHECK_MAX_PAGES,
     pageSize: AO3_PAGE_SIZE,
     gapMs: NEWCHECK_PAGE_GAP_MS,
@@ -344,7 +353,7 @@ export async function discoverGroupNew(group, { onProgress, shouldStop } = {}) {
       : searchTags(q, excludeNames, page, { patient: true, ...ao3Narrowing(g, prefs) })),
     write: (metas) => writeAo3Matches(g, metas, prefs, shelfExcl, dismissed, seen),
     reachedEnd: (metas) => pastAnchor(metas, anchor),
-    sleep,
+    sleep: wait,
     shouldStop: shouldStop || (() => false),
     onProgress,
   });
@@ -354,6 +363,91 @@ export async function discoverGroupNew(group, { onProgress, shouldStop } = {}) {
     ? { doneAt: saved.doneAt || null, anchor, startedAt, next: r.next }
     : { doneAt: startedAt });
   return { ...r, anchor, resumed: resuming };
+}
+
+// ---- the daily automatic check ----------------------------------------------
+// The nightly run can't search AO3 since its outage (it refuses GitHub's
+// servers), so nothing found new works unless you tapped "Check for new works"
+// in each group. When the app opens, this does that for every AO3 group:
+//   - at most once a day (every 3h while groups are still part-way through);
+//   - at most AUTO_PAGES pages per app open, AUTO_GROUP_PAGES per group, at the
+//     same 10s pace as a tap — a few minutes of quiet paging, not a burst;
+//   - stalest group first, part-way walks before that, so it rotates;
+//   - stops for good at AO3's first "slow down" or refusal (and doesn't start
+//     during the phone's AO3 cooldown), when the app goes to the background,
+//     or when you tap a sync yourself. Every stop keeps its place.
+const AUTO_KEY = 'fs-autonew';
+const AUTO_PAGES = 40;
+const AUTO_GROUP_PAGES = 10;
+const AUTO_START_DELAY_MS = 20000; // let the app settle first
+let autoRun = null;
+let autoAbort = false;
+// A wait the automatic check's own pauses use: ends early if a tap needs AO3.
+const nap = async (ms) => { for (let t = 0; t < ms && !autoAbort; t += 500) await sleep(500); };
+const hidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
+async function yieldToUser() {
+  if (!autoRun) return;
+  autoAbort = true;
+  await autoRun.catch(() => {});
+}
+
+export function autoCheckNewWorks() {
+  if (!autoRun) {
+    autoAbort = false;
+    autoRun = runAutoCheck().finally(() => { autoRun = null; autoAbort = false; });
+  }
+  return autoRun;
+}
+
+async function runAutoCheck() {
+  if (!hasSupabase) return { ran: false, why: 'offline' };
+  let last = null;
+  try { const { value } = await Preferences.get({ key: AUTO_KEY }); last = value ? JSON.parse(value) : null; } catch (e) { /* none */ }
+  if (!autoCheckDue({ last })) return { ran: false, why: 'not due' };
+  await nap(AUTO_START_DELAY_MS);
+  if (autoAbort || hidden()) return { ran: false, why: 'stepped aside' };
+  if ((await ao3CooldownLeftMs().catch(() => 0)) > 0) return { ran: false, why: 'AO3 cooldown' };
+
+  let groups = [];
+  try {
+    const { data } = await supabase
+      .from('tracked_groups')
+      .select('id,label,tags,excluded_tags,match_mode,source,status')
+      .order('created_at', { ascending: true });
+    groups = (data || []).filter((g) => (g.source || 'ao3') === 'ao3');
+  } catch (e) { return { ran: false, why: 'no groups' }; }
+  if (!groups.length) return { ran: false, why: 'no groups' };
+
+  const states = {};
+  for (const g of groups) states[g.id] = await readNewCheck(g.id);
+  const order = autoCheckOrder(groups, states);
+  const at = new Date().toISOString();
+  const stamp = (unfinished) => Preferences.set({ key: AUTO_KEY, value: JSON.stringify({ at, unfinished }) }).catch(() => {});
+  // Stamped before starting, so an app killed mid-check doesn't restart it on
+  // every open; the end stamp says whether there's more to do.
+  await stamp(true);
+
+  let budget = AUTO_PAGES;
+  let written = 0;
+  let pages = 0;
+  let unfinished = false;
+  let stop = 'done';
+  for (let i = 0; i < order.length; i += 1) {
+    if (budget <= 0 || autoAbort || hidden()) { unfinished = true; stop = budget <= 0 ? 'budget' : 'stepped aside'; break; }
+    if (i) await nap(NEWCHECK_PAGE_GAP_MS);
+    let r;
+    try {
+      r = await walkNew(order[i], { perTap: Math.min(budget, AUTO_GROUP_PAGES), shouldStop: () => autoAbort || hidden(), wait: nap });
+    } catch (e) { unfinished = true; stop = 'error'; break; }
+    written += r.written || 0;
+    pages += r.pages || 0;
+    budget -= Math.max(1, r.pages || 0);
+    if (r.next) unfinished = true;
+    if (['rate-limited', 'denied', 'ao3', 'save', 'stopped'].includes(r.stop)) { stop = r.stop; unfinished = true; break; }
+  }
+  await stamp(unfinished);
+  return { ran: true, written, pages, groups: order.length, stop, unfinished };
 }
 
 // Discover one romance.io Books group on-device: query the site's books API by the

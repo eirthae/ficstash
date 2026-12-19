@@ -4,6 +4,24 @@ All notable changes to FicStash are recorded here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/). The app has no numeric version
 scheme yet, so entries are dated and reference the commit that shipped them.
 
+## 2026-12-19 — The app checks for new works by itself (v0.8.86)
+
+The nightly run can't search AO3 since the outage (AO3 refuses GitHub's
+servers), so new works only arrived when you tapped "Check for new works" in a
+group. Now the app does that for every AO3 group when you open it.
+
+### Added
+
+- **A daily automatic check, on the phone.** About 20 seconds after the app
+  opens, it runs "Check for new works" for each AO3 group, stalest first. At
+  most 40 pages per app open and 10 per group, at the same 10-second pace as a
+  tap. That's a few minutes of quiet paging at most, not a burst. It runs once a
+  day, or after 3 hours if groups were left part-way (a big backlog takes a few
+  opens to clear).
+- It stops at AO3's first "slow down" or refusal and won't start during the
+  phone's AO3 cooldown. It also stops when the app goes to the background, or
+  when you tap a sync yourself (your tap goes first). Every stop keeps its place.
+
 ## 2026-12-19 — "Check for new works" finds all of them (v0.8.85)
 
 Checked against AO3 itself: the Shane Hollander/Ilya Rozanov group (complete,

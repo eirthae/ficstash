@@ -293,3 +293,25 @@ export function newCheckAnchor({ doneAt = null, now = Date.now(), fallbackDays =
 export function pastAnchor(results, anchor) {
   return !!anchor && (results || []).some((m) => m && m.updated && m.updated < anchor);
 }
+
+// ---- the daily automatic check --------------------------------------------
+// The nightly can't search AO3 any more, so the app checks for new works by
+// itself when it's opened: once a day, or sooner when the last one ran out of
+// page budget with groups still part-way through.
+const HOUR_MS = 60 * 60 * 1000;
+export function autoCheckDue({ last = null, now = Date.now(), gapHours = 20, retryHours = 3 } = {}) {
+  if (!last || !Number.isFinite(Date.parse(last.at))) return true;
+  const age = now - Date.parse(last.at);
+  if (age < 0) return true; // clock went backwards: don't wait forever
+  return age >= (last.unfinished ? retryHours : gapHours) * HOUR_MS;
+}
+
+// Which groups go first: one already part-way through a walk, then the one
+// whose last finished check is oldest (never-checked first). With a budget per
+// app open, that turns into a rotation, so a huge group can't starve the rest.
+export function autoCheckOrder(groups, states) {
+  const st = (g) => (states && states[g.id]) || {};
+  const rank = (g) => (st(g).next ? 0 : 1);
+  const when = (g) => { const t = Date.parse(st(g).doneAt || ''); return Number.isFinite(t) ? t : -Infinity; };
+  return [...(groups || [])].sort((a, b) => rank(a) - rank(b) || when(a) - when(b));
+}

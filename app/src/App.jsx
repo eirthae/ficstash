@@ -17,6 +17,7 @@ import { fetchWorks } from './lib/library.js';
 import { initReadingStore, absorbRemoteReadingTime } from './lib/reading.js';
 import { notifySavedAvailable, ensureNotifyPermission } from './lib/notify.js';
 import { kickDailySweepIfStale } from './lib/sync.js';
+import { autoCheckNewWorks } from './lib/ondevice.js';
 import { supabase, hasSupabase } from './lib/supabase.js';
 
 const READER_DEFAULTS = { theme: 'grey', font: 'georgia', size: 19, leading: 1.70, margin: 18, brightness: 1 };
@@ -143,6 +144,9 @@ export default function App() {
   useEffect(() => {
     if (!authed) return;
     kickDailySweepIfStale().catch(() => {});
+    // The nightly can't search AO3 any more; the phone checks for new works
+    // itself, once a day, a few minutes of paging at most (see ondevice.js).
+    autoCheckNewWorks().catch(() => {});
   }, [authed]);
 
   // works.read_seconds is the copy that survives a reinstall or a new device;
